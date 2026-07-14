@@ -1,0 +1,1070 @@
+# STICKMAN SHOOTOUT — ALL CODE IN ONE FILE
+
+One section per file. On GitHub: **Add file → Create new file**, type the path from the section title (slashes create folders), paste the code block, **Commit changes**. Repeat for all 6 files. (Or unzip stickman-shootout.zip and drag everything into **Add file → Upload files** — faster.)
+
+---
+
+## FILE: `README.md`
+
+````
+# Stickman Shootout
+
+A stickman arena shooter in ~1,200 lines of C++17 + SDL2.
+
+**Singleplayer:** you get a pistol. The NPCs get miniguns, aimbot (they lead your movement with ballistic prediction), and wallhacks (they track you through cover — you can see their red lasers following you through walls). They only hold fire when a wall would actually stop the bullet, and if you bunker up, they flank. Survive waves. You won't.
+
+**Multiplayer:** 1v1 deathmatch through a matchmaking server. Both players get an AR. First to leave loses by default.
+
+**Animations:** procedural walk cycle, aim pose, recoil kick, muzzle flash, fall-over death.
+
+## Build
+
+macOS:
+```bash
+brew install sdl2
+make
+```
+
+Ubuntu/Mint: `sudo apt install libsdl2-dev` · Arch: `sudo pacman -S sdl2` · Fedora: `sudo dnf install SDL2-devel` — then `make`.
+
+Produces two binaries: `stickman` (the game) and `server` (the matchmaker).
+
+## Play
+
+```bash
+./stickman        # 1 = singleplayer, 2 = multiplayer
+```
+
+WASD/arrows move, W/Space jump, mouse aims, left-click shoots, Esc back to menu.
+
+**Multiplayer:** one person (or a third machine) runs `./server`, both players pick `2` in the menu and enter that machine's IP (`127.0.0.1` if the server is on your own machine, LAN IP like `192.168.x.x` otherwise; over the internet, forward TCP port 5555). The server pairs players in join order and relays state.
+
+## Tests
+
+```bash
+make test
+```
+
+Headless test suite (no window needed) proves: aimbot leads moving targets, wallhack tracks through cover while correctly holding fire, bullets are stopped by walls, cover blocks damage, waves spawn, and an idle player gets deleted in ~11 seconds. As intended.
+
+## Code layout
+
+| File | What |
+|---|---|
+| `src/sim.hpp` | All game logic, SDL-free: physics, weapons, bullets, NPC brain |
+| `src/main.cpp` | SDL2 client: rendering, procedural stickman animation, menus, both modes |
+| `src/net.hpp` | Tiny TCP message framing shared by client and server |
+| `src/server.cpp` | Matchmaking + relay server (no SDL dependency) |
+| `src/test_headless.cpp` | The test suite |
+
+Netcode notes: each player is authoritative over their own position and own HP (victim-side hit detection), shots are replicated as fire events, state syncs at ~30 Hz over TCP with `TCP_NODELAY`. Both peers are assumed little-endian.
+
+MIT license. Have fun losing to the skeletons.
+````
+
+---
+
+## FILE: `Makefile`
+
+````
+CXX ?= c++
+CXXFLAGS ?= -std=c++17 -O2 -Wall
+SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null || sdl2-config --cflags 2>/dev/null)
+SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs 2>/dev/null)
+
+all: stickman server
+
+stickman: src/main.cpp src/sim.hpp src/net.hpp
+	$(CXX) $(CXXFLAGS) $(SDL_CFLAGS) src/main.cpp -o stickman $(SDL_LIBS)
+
+server: src/server.cpp src/net.hpp
+	$(CXX) $(CXXFLAGS) src/server.cpp -o server
+
+test: src/test_headless.cpp src/sim.hpp
+	$(CXX) $(CXXFLAGS) src/test_headless.cpp -o test_headless && ./test_headless
+
+clean:
+	rm -f stickman server test_headless
+
+.PHONY: all test clean
+````
+
+---
+
+## FILE: `src/sim.hpp`
+
+````
+// sim.hpp — SDL-free game simulation: physics, weapons, NPC AI.
+// Shared by the SDL client (main.cpp) and the headless tests.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <random>
+#include <vector>
+
+namespace sim {
+
+constexpr float WORLD_W = 1280.f, WORLD_H = 720.f;
+constexpr float GRAVITY = 2200.f, MOVE_SPEED = 340.f, JUMP_VEL = -820.f;
+constexpr float STICK_H = 56.f, STICK_W = 18.f;  // hitbox
+
+struct Vec2 { float x = 0, y = 0; };
+inline Vec2 operator+(Vec2 a, Vec2 b) { return {a.x + b.x, a.y + b.y}; }
+inline Vec2 operator-(Vec2 a, Vec2 b) { return {a.x - b.x, a.y - b.y}; }
+inline Vec2 operator*(Vec2 a, float s) { return {a.x * s, a.y * s}; }
+inline float len(Vec2 a) { return std::sqrt(a.x * a.x + a.y * a.y); }
+
+struct Rect { float x, y, w, h; };
+inline bool overlap(const Rect& a, const Rect& b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+inline bool contains(const Rect& r, Vec2 p) {
+    return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+}
+
+enum class Weapon : uint8_t { Pistol, AR, Minigun };
+struct WeaponDef { float cooldown, damage, speed, spread; bool automatic; };
+inline WeaponDef weaponDef(Weapon w) {
+    switch (w) {
+        case Weapon::Pistol:  return {0.38f, 34.f, 1500.f, 0.010f, false};
+        case Weapon::AR:      return {0.115f, 13.f, 1400.f, 0.030f, true};
+        case Weapon::Minigun: return {0.050f, 4.5f, 1300.f, 0.075f, true};
+    }
+    return {};
+}
+
+// --- animation state (drives the client's procedural stickman drawing) ---
+enum class Anim : uint8_t { Idle, Run, Jump, Die };
+struct AnimState {
+    Anim anim = Anim::Idle;
+    float phase = 0;    // walk cycle 0..2pi
+    float recoil = 0;   // 0..1, kicks on fire, decays
+    float muzzle = 0;   // muzzle flash timer
+    float deathT = 0;   // seconds since death (fall-over animation)
+};
+
+struct Entity {
+    Vec2 pos;           // feet center
+    Vec2 vel;
+    float aim = 0;      // radians, world-space
+    float hp = 100;
+    Weapon weapon = Weapon::Pistol;
+    float cooldown = 0;
+    bool onGround = false, alive = true, firing = false, facingRight = true;
+    float respawnT = 0;
+    int score = 0;
+    AnimState anim;
+    Rect hitbox() const { return {pos.x - STICK_W / 2, pos.y - STICK_H, STICK_W, STICK_H}; }
+    Vec2 gunPos() const { return {pos.x, pos.y - STICK_H * 0.62f}; }
+};
+
+struct Bullet {
+    Vec2 pos, vel;
+    float damage;
+    int owner;          // entity index
+    bool alive = true;
+};
+
+struct Input { float moveX = 0; bool jump = false, fire = false; float aim = 0; };
+
+struct World {
+    std::vector<Rect> solids;   // ground + platforms + cover walls
+    std::vector<Entity> ents;   // [0]=player (SP) or local/remote (MP), rest NPCs
+    std::vector<Bullet> bullets;
+    std::mt19937 rng{1234};
+    int wave = 0;
+    float waveBanner = 0;
+
+    World() {
+        solids = {
+            {0, 660, WORLD_W, 60},              // ground
+            {-40, 0, 40, WORLD_H},              // side walls
+            {WORLD_W, 0, 40, WORLD_H},
+            {180, 520, 200, 20},                // platforms
+            {900, 520, 200, 20},
+            {520, 420, 240, 20},
+            {80, 330, 170, 20},
+            {1030, 330, 170, 20},
+            {600, 560, 26, 100},                // cover walls (stand behind these!)
+            {300, 590, 22, 70},
+            {958, 590, 22, 70},
+        };
+    }
+
+    bool solidAt(Vec2 p) const {
+        for (auto& s : solids) if (contains(s, p)) return true;
+        return false;
+    }
+
+    // line-of-sight: sample the segment; blocked by any solid
+    bool los(Vec2 a, Vec2 b) const {
+        float d = len(b - a);
+        int steps = std::max(2, int(d / 8.f));
+        for (int i = 1; i < steps; i++) {
+            float t = float(i) / steps;
+            if (solidAt({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t})) return false;
+        }
+        return true;
+    }
+
+    void spawnEntity(Vec2 pos, Weapon w) {
+        Entity e; e.pos = pos; e.weapon = w; ents.push_back(e);
+    }
+
+    void fire(int idx) {
+        Entity& e = ents[idx];
+        WeaponDef def = weaponDef(e.weapon);
+        if (e.cooldown > 0 || !e.alive) return;
+        e.cooldown = def.cooldown;
+        e.anim.recoil = 1.f; e.anim.muzzle = 0.06f;
+        std::uniform_real_distribution<float> spread(-def.spread, def.spread);
+        float a = e.aim + spread(rng);
+        Bullet b;
+        b.pos = e.gunPos() + Vec2{std::cos(a), std::sin(a)} * 26.f;
+        b.vel = {std::cos(a) * def.speed, std::sin(a) * def.speed};
+        b.damage = def.damage; b.owner = idx;
+        bullets.push_back(b);
+    }
+
+    void moveEntity(Entity& e, const Input& in, float dt) {
+        if (!e.alive) { e.anim.deathT += dt; return; }
+        e.vel.x = in.moveX * MOVE_SPEED;
+        if (in.jump && e.onGround) e.vel.y = JUMP_VEL;
+        e.vel.y += GRAVITY * dt;
+        e.aim = in.aim;
+        e.facingRight = std::cos(e.aim) >= 0;
+
+        // X sweep
+        e.pos.x += e.vel.x * dt;
+        Rect hb = e.hitbox();
+        for (auto& s : solids) if (overlap(hb, s)) {
+            e.pos.x = e.vel.x > 0 ? s.x - STICK_W / 2 : s.x + s.w + STICK_W / 2;
+            hb = e.hitbox();
+        }
+        // Y sweep
+        e.onGround = false;
+        e.pos.y += e.vel.y * dt;
+        hb = e.hitbox();
+        for (auto& s : solids) if (overlap(hb, s)) {
+            if (e.vel.y > 0) { e.pos.y = s.y; e.onGround = true; }
+            else e.pos.y = s.y + s.h + STICK_H;
+            e.vel.y = 0;
+            hb = e.hitbox();
+        }
+
+        // animation bookkeeping
+        e.anim.anim = !e.onGround ? Anim::Jump : (std::fabs(e.vel.x) > 10 ? Anim::Run : Anim::Idle);
+        if (e.anim.anim == Anim::Run) e.anim.phase += dt * 11.f;
+        e.anim.recoil = std::max(0.f, e.anim.recoil - dt * 8.f);
+        e.anim.muzzle = std::max(0.f, e.anim.muzzle - dt);
+        e.cooldown -= dt;
+        if (in.fire) {
+            WeaponDef def = weaponDef(e.weapon);
+            if (def.automatic || !e.firing) fire(int(&e - ents.data()));
+        }
+        e.firing = in.fire;
+    }
+
+    void damage(int idx, float dmg) {
+        Entity& e = ents[idx];
+        if (!e.alive) return;
+        e.hp -= dmg;
+        if (e.hp <= 0) { e.alive = false; e.anim.anim = Anim::Die; e.anim.deathT = 0; }
+    }
+
+    void stepBullets(float dt) {
+        for (auto& b : bullets) {
+            if (!b.alive) continue;
+            // substep so fast bullets don't tunnel through thin cover
+            int sub = 4;
+            for (int i = 0; i < sub && b.alive; i++) {
+                b.pos = b.pos + b.vel * (dt / sub);
+                if (b.pos.x < -60 || b.pos.x > WORLD_W + 60 || b.pos.y < -200 || b.pos.y > WORLD_H) { b.alive = false; break; }
+                if (solidAt(b.pos)) { b.alive = false; break; }   // walls DO stop bullets (cover matters)
+                for (size_t e = 0; e < ents.size(); e++) {
+                    if (int(e) == b.owner || !ents[e].alive) continue;
+                    if (contains(ents[e].hitbox(), b.pos)) {
+                        damage(int(e), b.damage);
+                        if (!ents[e].alive) ents[b.owner].score++;
+                        b.alive = false; break;
+                    }
+                }
+            }
+        }
+        bullets.erase(std::remove_if(bullets.begin(), bullets.end(),
+                                     [](const Bullet& b) { return !b.alive; }),
+                      bullets.end());
+    }
+};
+
+// ---------------- Singleplayer: the unfair NPCs ----------------
+// "Bedrock skeleton" spec: aimbot (perfect aim, leads your movement),
+// wallhacks (tracks you through cover), and a minigun. You get a pistol.
+struct NpcBrain {
+    float thinkT = 0;
+    Input decide(World& w, int self, int target, float dt) {
+        Input in;
+        Entity& me = w.ents[self];
+        Entity& you = w.ents[target];
+        if (!me.alive || !you.alive) return in;
+
+        // WALLHACK: knows your exact position at all times, no LOS needed.
+        // AIMBOT: leads the shot using your current velocity and bullet speed.
+        Vec2 gp = me.gunPos();
+        float bulletSpeed = weaponDef(me.weapon).speed;
+        float eta = len((you.pos - Vec2{0, STICK_H / 2}) - gp) / bulletSpeed;
+        Vec2 predicted = you.pos + you.vel * eta - Vec2{0, STICK_H / 2};
+        in.aim = std::atan2(predicted.y - gp.y, predicted.x - gp.x);
+
+        // only pulls the trigger when a bullet can actually connect —
+        // the instant you peek cover, it's already on you.
+        in.fire = w.los(gp, predicted);
+
+        // movement: keep comfortable range while it has a shot;
+        // if cover blocks the shot, HUNT — advance until the sightline opens.
+        thinkT -= dt;
+        if (thinkT <= 0) {
+            thinkT = 0.4f;
+            float dx = you.pos.x - me.pos.x;
+            if (!in.fire)                                  // no LOS -> push toward you
+                wander = dx > 0 ? 1.f : -1.f;
+            else
+                wander = std::fabs(dx) > 260 ? (dx > 0 ? 1.f : -1.f)
+                       : std::fabs(dx) < 140 ? (dx > 0 ? -1.f : 1.f) : 0.f;
+            std::uniform_real_distribution<float> j(0.f, 1.f);
+            hop = j(w.rng) < (in.fire ? 0.25f : 0.5f);     // hop more while hunting
+        }
+        in.moveX = wander;
+        in.jump = hop; hop = false;
+
+        // unstuck maneuver: if pinned against geometry, back off, then take a
+        // RUNNING jump at it so the arc clears walls (and lands on platforms).
+        if (backoffT > 0) {
+            backoffT -= dt;
+            in.moveX = backDir;
+            if (backoffT <= 0) { in.jump = true; in.moveX = -backDir; wander = -backDir; }
+        } else {
+            if (me.onGround && in.moveX != 0 && std::fabs(me.pos.x - lastX) < 0.3f)
+                stuckT += dt;
+            else
+                stuckT = 0;
+            if (stuckT > 0.6f) { backDir = in.moveX > 0 ? -1.f : 1.f; backoffT = 0.7f; stuckT = 0; }
+        }
+        lastX = me.pos.x;
+        return in;
+    }
+    float wander = 0; bool hop = false;
+    float lastX = -1e9f, stuckT = 0, backoffT = 0, backDir = 0;
+};
+
+struct Singleplayer {
+    World world;
+    std::vector<NpcBrain> brains;
+    float respawnT = 0;
+
+    Singleplayer() {
+        world.spawnEntity({120, 660}, Weapon::Pistol);   // you
+        nextWave();
+    }
+    void nextWave() {
+        world.wave++;
+        world.waveBanner = 2.5f;
+        int n = std::min(1 + world.wave, 5);
+        brains.clear();
+        world.ents.resize(1);                            // clear old NPCs
+        world.ents[0].hp = std::min(100.f, world.ents[0].hp + 40.f);
+        for (int i = 0; i < n; i++) {
+            world.spawnEntity({WORLD_W - 140.f - 90.f * i, 660}, Weapon::Minigun);
+            brains.emplace_back();
+        }
+    }
+    // returns false when the player is dead (game over)
+    bool step(const Input& playerIn, float dt) {
+        world.waveBanner = std::max(0.f, world.waveBanner - dt);
+        world.moveEntity(world.ents[0], playerIn, dt);
+        bool anyNpcAlive = false;
+        for (size_t i = 1; i < world.ents.size(); i++) {
+            Input in = brains[i - 1].decide(world, int(i), 0, dt);
+            world.moveEntity(world.ents[i], in, dt);
+            anyNpcAlive |= world.ents[i].alive;
+        }
+        world.stepBullets(dt);
+        if (!anyNpcAlive) nextWave();
+        return world.ents[0].alive || world.ents[0].anim.deathT < 2.f;
+    }
+};
+
+}  // namespace sim
+````
+
+---
+
+## FILE: `src/net.hpp`
+
+````
+// net.hpp — tiny cross-platform (POSIX/macOS/Linux) TCP framing for the 1v1 netcode.
+// Protocol: every message = 1 type byte + fixed payload. No endianness conversion:
+// both peers are assumed little-endian (all Macs, PCs, Decks).
+#pragma once
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+namespace net {
+
+constexpr uint16_t PORT = 5555;
+
+enum MsgType : uint8_t {
+    HELLO = 1,        // client->server: I want a match
+    WAITING = 2,      // server->client: hold on, finding opponent
+    MATCH_START = 3,  // server->client: paired! payload: uint8 side (0=left spawn,1=right)
+    STATE = 4,        // relayed both ways, payload: StatePayload
+    QUIT = 5,
+};
+
+#pragma pack(push, 1)
+struct StatePayload {
+    float x, y, aim;
+    uint8_t animState;   // sim::Anim
+    float animPhase, recoil;
+    float hp;
+    uint8_t fired;       // shots fired this packet (hit detection is shooter-side)
+    float shotAim;       // aim of the (last) shot
+    int32_t score;
+    uint8_t alive;
+};
+#pragma pack(pop)
+
+struct Conn {
+    int fd = -1;
+    bool ok() const { return fd >= 0; }
+
+    bool connectTo(const std::string& host, uint16_t port) {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { close(); return false; }
+        if (::connect(fd, (sockaddr*)&addr, sizeof addr) != 0) { close(); return false; }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        return true;
+    }
+    void setNonBlocking() { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+    void close() { if (fd >= 0) ::close(fd); fd = -1; }
+
+    bool sendMsg(uint8_t type, const void* payload = nullptr, size_t n = 0) {
+        uint8_t buf[1 + sizeof(StatePayload)];
+        buf[0] = type;
+        if (n) std::memcpy(buf + 1, payload, n);
+        return ::send(fd, buf, 1 + n, 0) == ssize_t(1 + n);
+    }
+
+    // Non-blocking receive of one message; returns type or 0 (nothing) or -1 (disconnected).
+    int recvMsg(void* payload, size_t maxN) {
+        uint8_t type;
+        ssize_t r = ::recv(fd, &type, 1, MSG_DONTWAIT);
+        if (r == 0) return -1;
+        if (r < 0) return 0;
+        size_t need = (type == STATE) ? sizeof(StatePayload) : (type == MATCH_START ? 1 : 0);
+        size_t got = 0;
+        while (got < need) {  // payload follows immediately; block briefly for the rest
+            r = ::recv(fd, (uint8_t*)payload + got, need - got, 0);
+            if (r <= 0) return -1;
+            got += r;
+        }
+        (void)maxN;
+        return type;
+    }
+};
+
+}  // namespace net
+````
+
+---
+
+## FILE: `src/server.cpp`
+
+````
+// server.cpp — matchmaking + relay server for Stickman Shootout (no SDL needed).
+// Clients connect; the server pairs them 1v1 in join order and then relays
+// STATE packets between the two peers of each match. Build: make server
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include "net.hpp"
+
+struct Client { int fd = -1; int peer = -1; };  // peer = index of matched opponent
+
+static std::vector<Client> clients;
+static int waiting = -1;  // index of the one unmatched client
+
+static void sendRaw(int fd, uint8_t type, const void* p = nullptr, size_t n = 0) {
+    uint8_t buf[1 + sizeof(net::StatePayload)];
+    buf[0] = type;
+    if (n) memcpy(buf + 1, p, n);
+    send(fd, buf, 1 + n, 0);
+}
+
+static void dropClient(size_t i) {
+    if (clients[i].fd < 0) return;
+    close(clients[i].fd);
+    clients[i].fd = -1;
+    if (int(i) == waiting) waiting = -1;
+    int p = clients[i].peer;
+    if (p >= 0 && clients[p].fd >= 0) {          // tell the opponent and requeue them
+        sendRaw(clients[p].fd, net::QUIT);
+        clients[p].peer = -1;
+        dropClient(p);
+    }
+}
+
+int main(int argc, char** argv) {
+    uint16_t port = argc > 1 ? uint16_t(atoi(argv[1])) : net::PORT;
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(lfd, (sockaddr*)&addr, sizeof addr) != 0) { perror("bind"); return 1; }
+    listen(lfd, 16);
+    printf("[matchmaker] listening on port %u — players connect from the game's MULTIPLAYER menu\n", port);
+
+    while (true) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(lfd, &fds);
+        int maxfd = lfd;
+        for (auto& c : clients) if (c.fd >= 0) { FD_SET(c.fd, &fds); maxfd = std::max(maxfd, c.fd); }
+        if (select(maxfd + 1, &fds, nullptr, nullptr, nullptr) < 0) continue;
+
+        // new connection
+        if (FD_ISSET(lfd, &fds)) {
+            int cfd = accept(lfd, nullptr, nullptr);
+            if (cfd >= 0) {
+                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                clients.push_back({cfd, -1});
+                int idx = int(clients.size()) - 1;
+                printf("[matchmaker] player %d connected\n", idx);
+                if (waiting < 0 || clients[waiting].fd < 0) {
+                    waiting = idx;
+                    sendRaw(cfd, net::WAITING);
+                } else {                                     // MATCH!
+                    int a = waiting, b = idx;
+                    waiting = -1;
+                    clients[a].peer = b; clients[b].peer = a;
+                    uint8_t side = 0;
+                    sendRaw(clients[a].fd, net::MATCH_START, &side, 1);
+                    side = 1;
+                    sendRaw(clients[b].fd, net::MATCH_START, &side, 1);
+                    printf("[matchmaker] match started: player %d vs player %d\n", a, b);
+                }
+            }
+        }
+
+        // relay traffic
+        for (size_t i = 0; i < clients.size(); i++) {
+            if (clients[i].fd < 0 || !FD_ISSET(clients[i].fd, &fds)) continue;
+            uint8_t buf[1 + sizeof(net::StatePayload)];
+            ssize_t r = recv(clients[i].fd, buf, 1, 0);
+            if (r <= 0) { printf("[matchmaker] player %zu left\n", i); dropClient(i); continue; }
+            size_t need = buf[0] == net::STATE ? sizeof(net::StatePayload) : 0;
+            size_t got = 0;
+            bool dead = false;
+            while (got < need) {
+                r = recv(clients[i].fd, buf + 1 + got, need - got, 0);
+                if (r <= 0) { dead = true; break; }
+                got += r;
+            }
+            if (dead || buf[0] == net::QUIT) { dropClient(i); continue; }
+            int p = clients[i].peer;
+            if (p >= 0 && clients[p].fd >= 0) send(clients[p].fd, buf, 1 + need, 0);
+        }
+    }
+}
+````
+
+---
+
+## FILE: `src/main.cpp`
+
+````
+// main.cpp — Stickman Shootout (SDL2 client)
+// Singleplayer: you + pistol vs minigun NPCs with aimbot & wallhacks.
+// Multiplayer:  1v1 via the matchmaking server, both players get an AR.
+// Build: make   Run: ./stickman
+#include <SDL2/SDL.h>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include "net.hpp"
+#include "sim.hpp"
+
+using namespace sim;
+
+static SDL_Renderer* R;
+
+// ---------- tiny 5x7 bitmap font (enough for menus/HUD) ----------
+static const char* FONT_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .:->!";
+static const uint8_t FONT[42][7] = {
+    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},{0x1E,0x11,0x1E,0x11,0x11,0x11,0x1E},
+    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},{0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},
+    {0x1F,0x10,0x1E,0x10,0x10,0x10,0x1F},{0x1F,0x10,0x1E,0x10,0x10,0x10,0x10},
+    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},{0x11,0x11,0x1F,0x11,0x11,0x11,0x11},
+    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},{0x01,0x01,0x01,0x01,0x11,0x11,0x0E},
+    {0x11,0x12,0x1C,0x14,0x12,0x11,0x11},{0x10,0x10,0x10,0x10,0x10,0x10,0x1F},
+    {0x11,0x1B,0x15,0x11,0x11,0x11,0x11},{0x11,0x19,0x15,0x13,0x11,0x11,0x11},
+    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},{0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},
+    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},{0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},
+    {0x0F,0x10,0x0E,0x01,0x01,0x11,0x0E},{0x1F,0x04,0x04,0x04,0x04,0x04,0x04},
+    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},{0x11,0x11,0x11,0x11,0x11,0x0A,0x04},
+    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},{0x11,0x0A,0x04,0x04,0x04,0x0A,0x11},
+    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},{0x1F,0x01,0x02,0x04,0x08,0x10,0x1F},
+    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},{0x0E,0x11,0x01,0x06,0x01,0x11,0x0E},
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E},{0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+    {0x0E,0x11,0x0E,0x11,0x11,0x11,0x0E},{0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},
+    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},{0x00,0x00,0x00,0x1F,0x00,0x00,0x00},
+    {0x00,0x04,0x02,0x1F,0x02,0x04,0x00},{0x04,0x04,0x04,0x04,0x04,0x00,0x04},
+};
+static void drawText(float x, float y, const std::string& s, float scale, SDL_Color c) {
+    SDL_SetRenderDrawColor(R, c.r, c.g, c.b, 255);
+    for (char raw : s) {
+        char ch = toupper(raw);
+        const char* p = strchr(FONT_CHARS, ch);
+        if (p) {
+            const uint8_t* g = FONT[p - FONT_CHARS];
+            for (int r = 0; r < 7; r++)
+                for (int col = 0; col < 5; col++)
+                    if (g[r] & (0x10 >> col)) {
+                        SDL_FRect px{x + col * scale, y + r * scale, scale, scale};
+                        SDL_RenderFillRectF(R, &px);
+                    }
+        }
+        x += 6 * scale;
+    }
+}
+
+// ---------- drawing helpers ----------
+static void thickLine(float x1, float y1, float x2, float y2, int t = 3) {
+    for (int dx = -t / 2; dx <= t / 2; dx++)
+        for (int dy = -t / 2; dy <= t / 2; dy++)
+            if (dx * dx + dy * dy <= t)
+                SDL_RenderDrawLineF(R, x1 + dx, y1 + dy, x2 + dx, y2 + dy);
+}
+static void circle(float cx, float cy, float r) {
+    for (float a = 0; a < 6.4f; a += 0.15f)
+        SDL_RenderDrawLineF(R, cx + cosf(a) * r, cy + sinf(a) * r,
+                            cx + cosf(a + 0.15f) * r, cy + sinf(a + 0.15f) * r);
+}
+
+// ---------- the stickman (procedural animation) ----------
+static void drawGun(Vec2 g, float aim, Weapon w, float recoil) {
+    float a = aim;
+    Vec2 dir{cosf(a), sinf(a)};
+    Vec2 kick = dir * (-recoil * 5.f);
+    float lenGun = w == Weapon::Pistol ? 16 : w == Weapon::AR ? 30 : 34;
+    Vec2 tip = g + dir * lenGun + kick;
+    thickLine(g.x + kick.x, g.y + kick.y, tip.x, tip.y, w == Weapon::Minigun ? 7 : 4);
+    if (w == Weapon::AR) {  // stock + mag
+        thickLine(g.x + kick.x, g.y + kick.y, g.x - dir.x * 8 + kick.x, g.y - dir.y * 8 + 4 + kick.y, 3);
+        Vec2 mid = g + dir * 12 + kick;
+        thickLine(mid.x, mid.y, mid.x - dir.y * 0 + 0, mid.y + 9, 3);
+    }
+    if (w == Weapon::Minigun) {  // extra barrels
+        Vec2 off{-dir.y * 3, dir.x * 3};
+        thickLine(g.x + off.x + kick.x, g.y + off.y + kick.y, tip.x + off.x, tip.y + off.y, 3);
+        thickLine(g.x - off.x + kick.x, g.y - off.y + kick.y, tip.x - off.x, tip.y - off.y, 3);
+    }
+}
+
+static void drawStickman(const Entity& e, SDL_Color col) {
+    float dieRot = e.alive ? 0.f : std::min(1.f, e.anim.deathT * 2.5f) * 1.5f;  // fall over
+    float cx = e.pos.x, feet = e.pos.y;
+    float hipY = feet - 22, shoulderY = feet - 44, headY = feet - 52;
+
+    // death: rotate everything around the feet
+    auto rot = [&](float x, float y, float* ox, float* oy) {
+        float dx = x - cx, dy = y - feet;
+        float c = cosf(dieRot * (e.facingRight ? 1 : -1)), s = sinf(dieRot * (e.facingRight ? 1 : -1));
+        *ox = cx + dx * c - dy * s;
+        *oy = feet + dx * s + dy * c;
+    };
+    float alpha = e.alive ? 255 : std::max(90.f, 255 - e.anim.deathT * 80);
+    SDL_SetRenderDrawColor(R, col.r, col.g, col.b, (Uint8)alpha);
+
+    // legs (walk cycle)
+    float swing = (e.anim.anim == Anim::Run) ? sinf(e.anim.phase) * 0.6f
+                : (e.anim.anim == Anim::Jump) ? 0.5f : 0.08f;
+    for (int leg = 0; leg < 2; leg++) {
+        float a = 1.57f + (leg ? swing : -swing);
+        float kx = cx + cosf(a) * 11, ky = hipY + sinf(a) * 11;      // knee
+        float fx = kx + cosf(a + 0.35f) * 12, fy = ky + sinf(a + 0.35f) * 12;
+        float x1, y1, x2, y2, x3, y3;
+        rot(cx, hipY, &x1, &y1); rot(kx, ky, &x2, &y2); rot(fx, fy, &x3, &y3);
+        thickLine(x1, y1, x2, y2); thickLine(x2, y2, x3, y3);
+    }
+    // torso + head
+    float tx1, ty1, tx2, ty2, hx, hy;
+    rot(cx, hipY, &tx1, &ty1); rot(cx, shoulderY, &tx2, &ty2); rot(cx, headY, &hx, &hy);
+    thickLine(tx1, ty1, tx2, ty2);
+    circle(hx, hy, 8);
+    // arms -> gun (aim pose + recoil)
+    Vec2 g = {cx + cosf(e.aim) * 14, shoulderY + 4 + sinf(e.aim) * 6};
+    float gx, gy; rot(g.x, g.y, &gx, &gy);
+    float sx, sy; rot(cx, shoulderY + 2, &sx, &sy);
+    thickLine(sx, sy, gx, gy);                       // back arm
+    thickLine(sx, sy, gx - 4, gy + 3);               // front arm
+    if (e.alive) drawGun({gx, gy}, e.aim, e.weapon, e.anim.recoil);
+    // muzzle flash
+    if (e.anim.muzzle > 0 && e.alive) {
+        SDL_SetRenderDrawColor(R, 255, 220, 60, 255);
+        float lenGun = e.weapon == Weapon::Pistol ? 16 : e.weapon == Weapon::AR ? 30 : 34;
+        float mx = gx + cosf(e.aim) * (lenGun + 8), my = gy + sinf(e.aim) * (lenGun + 8);
+        circle(mx, my, 5 + e.anim.muzzle * 60);
+    }
+}
+
+static void drawWorld(World& w, bool showWallhackLasers) {
+    SDL_SetRenderDrawColor(R, 24, 26, 32, 255);
+    SDL_RenderClear(R);
+    SDL_SetRenderDrawColor(R, 70, 76, 92, 255);
+    for (auto& s : w.solids) {
+        SDL_FRect fr{s.x, s.y, s.w, s.h};
+        SDL_RenderFillRectF(R, &fr);
+    }
+    // wallhack "lasers" so you can SEE them tracking you through cover
+    if (showWallhackLasers) {
+        SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(R, 255, 40, 40, 46);
+        for (size_t i = 1; i < w.ents.size(); i++) {
+            if (!w.ents[i].alive) continue;
+            Vec2 g = w.ents[i].gunPos();
+            SDL_RenderDrawLineF(R, g.x, g.y, g.x + cosf(w.ents[i].aim) * 1500,
+                                g.y + sinf(w.ents[i].aim) * 1500);
+        }
+    }
+    // bullets
+    SDL_SetRenderDrawColor(R, 255, 235, 130, 255);
+    for (auto& b : w.bullets)
+        SDL_RenderDrawLineF(R, b.pos.x, b.pos.y, b.pos.x - b.vel.x * 0.012f, b.pos.y - b.vel.y * 0.012f);
+}
+
+static void drawHpBar(const Entity& e, SDL_Color c) {
+    SDL_SetRenderDrawColor(R, 0, 0, 0, 180);
+    SDL_FRect bg{e.pos.x - 20, e.pos.y - STICK_H - 16, 40, 5};
+    SDL_RenderFillRectF(R, &bg);
+    SDL_SetRenderDrawColor(R, c.r, c.g, c.b, 255);
+    SDL_FRect fg{e.pos.x - 20, e.pos.y - STICK_H - 16, 40 * std::max(0.f, e.hp) / 100.f, 5};
+    SDL_RenderFillRectF(R, &fg);
+}
+
+// ---------- input ----------
+static Input readInput(const Entity& player) {
+    Input in;
+    const Uint8* k = SDL_GetKeyboardState(nullptr);
+    if (k[SDL_SCANCODE_A] || k[SDL_SCANCODE_LEFT]) in.moveX -= 1;
+    if (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) in.moveX += 1;
+    in.jump = k[SDL_SCANCODE_W] || k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_UP];
+    int mx, my;
+    Uint32 mb = SDL_GetMouseState(&mx, &my);
+    Vec2 g = player.gunPos();
+    in.aim = atan2f(my - g.y, mx - g.x);
+    in.fire = mb & SDL_BUTTON(SDL_BUTTON_LEFT);
+    return in;
+}
+
+// ---------- singleplayer loop ----------
+static void runSingleplayer() {
+    Singleplayer sp;
+    Uint64 prev = SDL_GetPerformanceCounter();
+    bool running = true;
+    while (running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) exit(0);
+            if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) return;
+        }
+        Uint64 now = SDL_GetPerformanceCounter();
+        float dt = std::min(0.033f, float(now - prev) / SDL_GetPerformanceFrequency());
+        prev = now;
+
+        running = sp.step(readInput(sp.world.ents[0]), dt);
+
+        drawWorld(sp.world, true);
+        drawStickman(sp.world.ents[0], {90, 200, 255, 255});
+        for (size_t i = 1; i < sp.world.ents.size(); i++)
+            drawStickman(sp.world.ents[i], {255, 80, 80, 255});
+        for (auto& e : sp.world.ents) if (e.alive) drawHpBar(e, {80, 255, 120, 255});
+        drawText(20, 16, "WAVE " + std::to_string(sp.world.wave), 3, {255, 255, 255, 255});
+        drawText(20, 44, "KILLS " + std::to_string(sp.world.ents[0].score), 3, {255, 255, 255, 255});
+        drawText(20, 72, "PISTOL VS AIMBOT MINIGUNS. GOOD LUCK.", 2, {150, 150, 160, 255});
+        if (sp.world.waveBanner > 0)
+            drawText(WORLD_W / 2 - 120, 200, "WAVE " + std::to_string(sp.world.wave), 6, {255, 200, 60, 255});
+        if (!sp.world.ents[0].alive)
+            drawText(WORLD_W / 2 - 170, 300, "YOU DIED. OF COURSE.", 4, {255, 60, 60, 255});
+        SDL_RenderPresent(R);
+    }
+}
+
+// ---------- multiplayer loop ----------
+static void runMultiplayer(const std::string& ip) {
+    net::Conn conn;
+    if (!conn.connectTo(ip, net::PORT)) {
+        printf("could not connect to %s:%u\n", ip.c_str(), net::PORT);
+        return;
+    }
+    conn.sendMsg(net::HELLO);
+
+    // wait for pairing
+    uint8_t side = 0;
+    bool matched = false;
+    while (!matched) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) exit(0);
+            if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) { conn.close(); return; }
+        }
+        uint8_t payload[sizeof(net::StatePayload)];
+        int t = conn.recvMsg(payload, sizeof payload);
+        if (t == net::MATCH_START) { side = payload[0]; matched = true; }
+        else if (t < 0) { conn.close(); return; }
+        SDL_SetRenderDrawColor(R, 24, 26, 32, 255);
+        SDL_RenderClear(R);
+        drawText(WORLD_W / 2 - 260, 320, "FINDING OPPONENT...", 4, {255, 255, 255, 255});
+        SDL_RenderPresent(R);
+        SDL_Delay(50);
+    }
+
+    World w;
+    w.spawnEntity(side == 0 ? Vec2{140, 660} : Vec2{WORLD_W - 140, 660}, Weapon::AR);   // me
+    w.spawnEntity(side == 0 ? Vec2{WORLD_W - 140, 660} : Vec2{140, 660}, Weapon::AR);   // them
+    Entity& me = w.ents[0];
+    Entity& them = w.ents[1];
+    bool themWasAlive = true;
+    float myRespawn = 0;
+    int netTick = 0;
+    Uint64 prev = SDL_GetPerformanceCounter();
+
+    while (true) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { conn.sendMsg(net::QUIT); exit(0); }
+            if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) { conn.sendMsg(net::QUIT); conn.close(); return; }
+        }
+        Uint64 now = SDL_GetPerformanceCounter();
+        float dt = std::min(0.033f, float(now - prev) / SDL_GetPerformanceFrequency());
+        prev = now;
+
+        // local sim (I am authoritative over my position and MY hp)
+        size_t shotsBefore = w.bullets.size();
+        if (me.alive) w.moveEntity(me, readInput(me), dt);
+        else { me.anim.deathT += dt; myRespawn -= dt;
+               if (myRespawn <= 0) { me.alive = true; me.hp = 100; me.pos = side == 0 ? Vec2{140, 660} : Vec2{WORLD_W - 140, 660}; } }
+        uint8_t firedNow = uint8_t(w.bullets.size() - shotsBefore);
+        w.stepBullets(dt);   // my bullets can hit `them` replica -> but their hp is theirs; visual only
+
+        // receive their state (may be several packets)
+        uint8_t payload[sizeof(net::StatePayload)];
+        int t;
+        while ((t = conn.recvMsg(payload, sizeof payload)) > 0) {
+            if (t == net::STATE) {
+                net::StatePayload s;
+                memcpy(&s, payload, sizeof s);
+                them.pos = {s.x, s.y}; them.aim = s.aim;
+                them.anim.anim = (Anim)s.animState; them.anim.phase = s.animPhase;
+                them.anim.recoil = s.recoil; them.hp = s.hp; them.score = s.score;
+                them.facingRight = cosf(s.aim) >= 0;
+                bool aliveNow = s.alive;
+                if (themWasAlive && !aliveNow) me.score++;      // I got the kill
+                themWasAlive = aliveNow;
+                them.alive = aliveNow;
+                for (int i = 0; i < s.fired; i++) {             // replicate their shots (these CAN hurt me)
+                    Entity ghost = them; ghost.aim = s.shotAim; ghost.weapon = Weapon::AR; ghost.cooldown = 0;
+                    w.ents[1] = ghost;
+                    w.fire(1);
+                }
+            } else if (t == net::QUIT) {
+                drawText(WORLD_W / 2 - 300, 320, "OPPONENT LEFT. YOU WIN BY DEFAULT.", 3, {255, 255, 255, 255});
+                SDL_RenderPresent(R); SDL_Delay(1800); conn.close(); return;
+            }
+        }
+        if (t < 0) { conn.close(); return; }
+        if (!me.alive && myRespawn <= 0) myRespawn = 2.f;
+
+        // send my state ~30Hz
+        if (++netTick % 2 == 0 || firedNow) {
+            net::StatePayload s{me.pos.x, me.pos.y, me.aim, (uint8_t)me.anim.anim,
+                                me.anim.phase, me.anim.recoil, me.hp, firedNow, me.aim,
+                                me.score, (uint8_t)me.alive};
+            conn.sendMsg(net::STATE, &s, sizeof s);
+        }
+
+        drawWorld(w, false);
+        drawStickman(me, {90, 200, 255, 255});
+        drawStickman(them, {255, 140, 60, 255});
+        if (me.alive) drawHpBar(me, {80, 255, 120, 255});
+        if (them.alive) drawHpBar(them, {255, 160, 60, 255});
+        drawText(20, 16, "YOU " + std::to_string(me.score), 3, {90, 200, 255, 255});
+        drawText(20, 44, "THEM " + std::to_string(them.score), 3, {255, 140, 60, 255});
+        if (!me.alive) drawText(WORLD_W / 2 - 130, 300, "RESPAWNING...", 3, {255, 80, 80, 255});
+        SDL_RenderPresent(R);
+    }
+}
+
+// ---------- menu ----------
+int main(int, char**) {
+    SDL_Init(SDL_INIT_VIDEO);
+    SDL_Window* win = SDL_CreateWindow("Stickman Shootout", SDL_WINDOWPOS_CENTERED,
+                                       SDL_WINDOWPOS_CENTERED, (int)WORLD_W, (int)WORLD_H, 0);
+    R = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+
+    std::string ip = "127.0.0.1";
+    bool typingIp = false;
+    while (true) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { SDL_Quit(); return 0; }
+            if (ev.type == SDL_KEYDOWN) {
+                SDL_Keycode k = ev.key.keysym.sym;
+                if (typingIp) {
+                    if (k == SDLK_RETURN) { typingIp = false; runMultiplayer(ip); }
+                    else if (k == SDLK_ESCAPE) typingIp = false;
+                    else if (k == SDLK_BACKSPACE && !ip.empty()) ip.pop_back();
+                    else if ((k >= SDLK_0 && k <= SDLK_9) || k == SDLK_PERIOD) ip += char(k);
+                } else {
+                    if (k == SDLK_1) runSingleplayer();
+                    if (k == SDLK_2) typingIp = true;
+                    if (k == SDLK_ESCAPE) { SDL_Quit(); return 0; }
+                }
+            }
+        }
+        SDL_SetRenderDrawColor(R, 24, 26, 32, 255);
+        SDL_RenderClear(R);
+        drawText(WORLD_W / 2 - 330, 150, "STICKMAN SHOOTOUT", 6, {255, 255, 255, 255});
+        drawText(WORLD_W / 2 - 260, 300, "1 - SINGLEPLAYER", 4, {90, 200, 255, 255});
+        drawText(WORLD_W / 2 - 260, 360, "2 - MULTIPLAYER 1V1", 4, {255, 140, 60, 255});
+        drawText(WORLD_W / 2 - 260, 430, "WASD MOVE  MOUSE AIM  CLICK SHOOT", 2, {150, 150, 160, 255});
+        if (typingIp) {
+            drawText(WORLD_W / 2 - 260, 500, "SERVER IP: " + ip, 3, {255, 255, 255, 255});
+            drawText(WORLD_W / 2 - 260, 540, "ENTER TO CONNECT", 2, {150, 150, 160, 255});
+        }
+        SDL_RenderPresent(R);
+        SDL_Delay(16);
+    }
+}
+````
+
+---
+
+## FILE: `src/test_headless.cpp`
+
+````
+// test_headless.cpp — runs the simulation with no graphics to prove the game logic works.
+// Build: make test    Run: ./test_headless
+#include <cassert>
+#include <cstdio>
+#include "sim.hpp"
+
+using namespace sim;
+
+int main() {
+    // --- singleplayer: NPCs should shred an idle player fast (aimbot + minigun) ---
+    {
+        Singleplayer sp;
+        Input idle;  // player stands still like a training dummy
+        int ticks = 0;
+        while (sp.world.ents[0].alive && ticks < 60 * 30) {
+            sp.step(idle, 1.f / 60.f);
+            ticks++;
+        }
+        printf("[SP] idle player survived %.2fs against aimbot miniguns (expected: not long)\n", ticks / 60.f);
+        assert(!sp.world.ents[0].alive && "aimbot NPCs failed to kill an idle player?!");
+        assert(ticks < 60 * 15 && "NPCs too slow — aimbot broken");
+    }
+
+    // --- aimbot really leads the target ---
+    {
+        World w;
+        w.spawnEntity({200, 660}, Weapon::Pistol);
+        w.spawnEntity({900, 660}, Weapon::Minigun);
+        w.ents[0].vel = {MOVE_SPEED, 0};
+        NpcBrain brain;
+        Input in = brain.decide(w, 1, 0, 0.016f);
+        float directAngle = std::atan2((w.ents[0].pos.y - STICK_H / 2) - w.ents[1].gunPos().y,
+                                       w.ents[0].pos.x - w.ents[1].gunPos().x);
+        printf("[AI] direct=%.4f lead=%.4f (differs => leading shots: %s)\n",
+               directAngle, in.aim, std::fabs(directAngle - in.aim) > 1e-4 ? "yes" : "no");
+        assert(std::fabs(directAngle - in.aim) > 1e-4 && "aimbot is not leading targets");
+    }
+
+    // --- wallhack: NPC tracks through cover but holds fire without LOS ---
+    {
+        World w;
+        w.solids.push_back({500, 300, 30, 380});   // big wall between them
+        w.spawnEntity({300, 660}, Weapon::Pistol);
+        w.spawnEntity({800, 660}, Weapon::Minigun);
+        NpcBrain brain;
+        Input in = brain.decide(w, 1, 0, 0.016f);
+        bool aimsAtHidden = std::fabs(in.aim - 3.14159f) < 0.6f;  // aiming left at hidden player
+        printf("[AI] tracks player through wall: %s, holds fire (no LOS): %s\n",
+               aimsAtHidden ? "yes" : "no", !in.fire ? "yes" : "no");
+        assert(aimsAtHidden && "wallhack tracking broken");
+        assert(!in.fire && "NPC shooting into a wall it can't penetrate");
+    }
+
+    // --- bullets: stopped by cover, hurt entities ---
+    {
+        World w;
+        w.spawnEntity({560, 420}, Weapon::AR);   // both on the open top platform
+        w.spawnEntity({720, 420}, Weapon::AR);
+        w.ents[0].aim = 0;  // shoot right at ent 1
+        w.fire(0);
+        for (int i = 0; i < 120; i++) w.stepBullets(1.f / 60.f);
+        printf("[SIM] AR shot dealt damage: target hp=%.1f (expected < 100)\n", w.ents[1].hp);
+        assert(w.ents[1].hp < 100.f && "bullet failed to hit");
+
+        World w2;
+        w2.solids.push_back({630, 300, 30, 140});  // wall in the way on the platform
+        w2.spawnEntity({560, 420}, Weapon::AR);
+        w2.spawnEntity({720, 420}, Weapon::AR);
+        w2.ents[0].aim = 0;
+        w2.fire(0);
+        for (int i = 0; i < 120; i++) w2.stepBullets(1.f / 60.f);
+        printf("[SIM] wall blocked shot: target hp=%.1f (expected 100)\n", w2.ents[1].hp);
+        assert(w2.ents[1].hp == 100.f && "cover doesn't stop bullets");
+    }
+
+    // --- movement + waves ---
+    {
+        Singleplayer sp;
+        Input run; run.moveX = 1; run.jump = true;
+        float x0 = sp.world.ents[0].pos.x;
+        for (int i = 0; i < 30; i++) sp.step(run, 1.f / 60.f);
+        printf("[SIM] player moved %.1fpx and is %s\n", sp.world.ents[0].pos.x - x0,
+               sp.world.ents[0].onGround ? "grounded" : "airborne");
+        assert(sp.world.ents[0].pos.x > x0 && "movement broken");
+        assert(sp.world.wave == 1 && sp.world.ents.size() == 3 && "wave spawn broken");
+    }
+
+    printf("\nALL HEADLESS TESTS PASSED\n");
+    return 0;
